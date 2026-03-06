@@ -32,54 +32,55 @@ namespace libsemigroups {
 
       std::function<void(void)> _func;
       std::mutex                _mtx;
+      std::condition_variable   _cv;
       bool                      _stop;
       nanoseconds               _report_time_interval;
+      std::thread               _thread;
 
      public:
       template <typename Func, typename Time = std::chrono::seconds>
       explicit TickerImpl(Func&& func, Time time = std::chrono::seconds(1))
           : _func(std::forward<Func>(func)),
+            _mtx(),
+            _cv(),
             _stop(false),
-            _report_time_interval(nanoseconds(time)) {
-        auto thread_func = [this](TickerImpl* dtg) {
-          std::unique_ptr<TickerImpl> ptr;
-          ptr.reset(dtg);
-          std::this_thread::sleep_for(_report_time_interval);
-          while (true) {
-            {
-              std::lock_guard<std::mutex> lck(_mtx);
-              // This stops _func() from being called, when the object it
-              // relates to is destroyed, two scenarios arise:
-              // 1. the Ticker goes out of scope, the mutex is locked, then
-              //    _stop is set to false, Ticker is destroyed, maybe the
-              //    object where Ticker is created is also destroyed (the
-              //    object containing _func and/or its related data), then
-              //    we acquire the mutex here, and _stop is false, so we
-              //    don't call _func (which is actually destroyed).
-              // 2. we acquire the lock on the mutex here first, and then
-              //    Ticker goes out of scope, the destructor of Ticker is
-              //    then blocked (and so too is the possible destruction of
-              //    the object containing the data for _func) until we've
-              //    finished calling _func again.
-              if (!_stop) {
-                _func();
-              } else {
-                break;
-              }
-            }
-            std::this_thread::sleep_for(_report_time_interval);
-          }
-        };
-        auto t = std::thread(thread_func, this);
-        t.detach();
+            _report_time_interval(nanoseconds(time)),
+            _thread([this]() { run(); }) {}
+
+      ~TickerImpl() {
+        stop();
+        join();
       }
 
       void stop() {
-        _stop = true;
+        {
+          std::lock_guard<std::mutex> lck(_mtx);
+          _stop = true;
+        }
+        _cv.notify_all();
       }
 
-      std::mutex& mtx() noexcept {
-        return _mtx;
+      void join() {
+        if (_thread.joinable()) {
+          _thread.join();
+        }
+      }
+
+     private:
+      void run() {
+        std::unique_lock<std::mutex> lck(_mtx);
+
+        if (_cv.wait_for(
+                lck, _report_time_interval, [this]() { return _stop; })) {
+          return;
+        }
+
+        while (!_stop) {
+          // Calling _func while holding _mtx ensures that Ticker::~Ticker can
+          // block until _func returns before the owning object is destroyed.
+          _func();
+          _cv.wait_for(lck, _report_time_interval, [this]() { return _stop; });
+        }
       }
     };  // TickerImpl
 
